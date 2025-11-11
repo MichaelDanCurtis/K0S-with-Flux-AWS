@@ -1,0 +1,16 @@
+# Kubeconfig files
+kubeconfig
+*.kubeconfig
+
+# SSH keys
+*.pem
+*.key
+id_rsa*
+
+# Deployment outputs and local configs
+deployment-info.txt
+kubeconfig.yaml
+lens-kubeconfig.yaml
+k0rdent/deployment-info.txt
+k0rdent/kubeconfig.yaml
+k0rdent/lens-kubeconfig.yaml

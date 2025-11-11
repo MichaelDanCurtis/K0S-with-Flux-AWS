@@ -1,0 +1,594 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'k0rdent Management Cluster on AWS with k0s and Observability'
+
+Parameters:
+  VpcId:
+    Description: ID of the existing shared VPC
+    Type: AWS::EC2::VPC::Id
+    ConstraintDescription: Must be a valid VPC ID
+
+  PrivateSubnetIds:
+    Description: Comma-delimited list of private subnet IDs in the shared VPC (at least one required)
+    Type: List<AWS::EC2::Subnet::Id>
+    ConstraintDescription: Must be valid subnet IDs within the specified VPC
+
+  InstanceType:
+    Description: EC2 instance type for k0rdent management cluster nodes (t3.xlarge or larger recommended)
+    Type: String
+    Default: t3.xlarge
+    AllowedValues:
+      - t3.xlarge
+      - t3.2xlarge
+      - m5.xlarge
+      - m5.2xlarge
+      - m5.4xlarge
+    ConstraintDescription: Must be a valid EC2 instance type (minimum t3.xlarge recommended for k0rdent)
+
+  KeyName:
+    Description: Name of an existing EC2 KeyPair to enable SSH access
+    Type: AWS::EC2::KeyPair::KeyName
+    ConstraintDescription: Must be the name of an existing EC2 KeyPair
+
+  VpcCidr:
+    Description: CIDR block of the VPC for internal security group rules (typically 10.0.0.0/16 or similar)
+    Type: String
+    Default: 10.0.0.0/16
+    AllowedPattern: (\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/(\d{1,2})
+    ConstraintDescription: Must be a valid IP CIDR range of the form x.x.x.x/x
+
+  SSHLocation:
+    Description: IP address range that can SSH to the EC2 instances (VPN/Bastion CIDR, defaults to VPC CIDR)
+    Type: String
+    Default: 10.0.0.0/16
+    AllowedPattern: (\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/(\d{1,2})
+    ConstraintDescription: Must be a valid IP CIDR range of the form x.x.x.x/x
+
+  ControllerCount:
+    Description: Number of k0s controller nodes (1 or 3 recommended for k0rdent)
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 3
+
+  WorkerCount:
+    Description: Number of k0s worker nodes
+    Type: Number
+    Default: 2
+    MinValue: 0
+    MaxValue: 10
+
+Mappings:
+  RegionMap:
+    us-east-1:
+      AMI: ami-0c7217cdde317cfec  # Ubuntu 22.04 LTS
+    us-west-2:
+      AMI: ami-0efcece6bed30fd98  # Ubuntu 22.04 LTS
+    eu-west-1:
+      AMI: ami-0905a3c97561e0b69  # Ubuntu 22.04 LTS
+    eu-central-1:
+      AMI: ami-0faab6bdbac9486fb  # Ubuntu 22.04 LTS
+    ap-southeast-1:
+      AMI: ami-0df7a207adb9748c7  # Ubuntu 22.04 LTS
+
+Resources:
+  # Security Groups
+  K0rdentSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${AWS::StackName}-k0rdent-sg'
+      GroupDescription: Security group for k0rdent management cluster nodes
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        # SSH Access
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref SSHLocation
+          Description: SSH access
+        # Kubernetes API Server (VPC-only access)
+        - IpProtocol: tcp
+          FromPort: 6443
+          ToPort: 6443
+          CidrIp: !Ref VpcCidr
+          Description: Kubernetes API (VPC-only)
+        # k0s join API
+        - IpProtocol: tcp
+          FromPort: 9443
+          ToPort: 9443
+          CidrIp: !Ref VpcCidr
+          Description: k0s join API
+        # Konnectivity
+        - IpProtocol: tcp
+          FromPort: 8132
+          ToPort: 8133
+          CidrIp: !Ref VpcCidr
+          Description: Konnectivity server
+        # NodePort range for services (including Grafana)
+        - IpProtocol: tcp
+          FromPort: 30000
+          ToPort: 32767
+          CidrIp: !Ref VpcCidr
+          Description: NodePort services (VPC-only)
+        # Prometheus (if exposed)
+        - IpProtocol: tcp
+          FromPort: 9090
+          ToPort: 9090
+          CidrIp: !Ref VpcCidr
+          Description: Prometheus (VPC-only)
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: Allow all outbound traffic
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-k0rdent-sg'
+
+  # Self-referencing security group rules for inter-node communication
+  K0rdentSecurityGroupIngressSelf:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref K0rdentSecurityGroup
+      IpProtocol: -1
+      SourceSecurityGroupId: !Ref K0rdentSecurityGroup
+      Description: Allow all traffic between k0rdent cluster nodes
+
+  # IAM Role for k0s nodes (with SSM and k0rdent permissions)
+  K0rdentNodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+      Policies:
+        - PolicyName: K0rdentManagementClusterPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # EC2 permissions for Cluster API
+              - Effect: Allow
+                Action:
+                  - 'ec2:Describe*'
+                  - 'ec2:CreateTags'
+                  - 'ec2:DeleteTags'
+                  - 'ec2:RunInstances'
+                  - 'ec2:TerminateInstances'
+                  - 'ec2:CreateSecurityGroup'
+                  - 'ec2:DeleteSecurityGroup'
+                  - 'ec2:AuthorizeSecurityGroupIngress'
+                  - 'ec2:AuthorizeSecurityGroupEgress'
+                  - 'ec2:RevokeSecurityGroupIngress'
+                  - 'ec2:RevokeSecurityGroupEgress'
+                  - 'ec2:CreateKeyPair'
+                  - 'ec2:DeleteKeyPair'
+                  - 'ec2:CreateVolume'
+                  - 'ec2:DeleteVolume'
+                  - 'ec2:AttachVolume'
+                  - 'ec2:DetachVolume'
+                Resource: '*'
+              # ELB permissions for LoadBalancer services
+              - Effect: Allow
+                Action:
+                  - 'elasticloadbalancing:Describe*'
+                  - 'elasticloadbalancing:CreateLoadBalancer'
+                  - 'elasticloadbalancing:DeleteLoadBalancer'
+                  - 'elasticloadbalancing:ConfigureHealthCheck'
+                  - 'elasticloadbalancing:RegisterInstancesWithLoadBalancer'
+                  - 'elasticloadbalancing:DeregisterInstancesFromLoadBalancer'
+                  - 'elasticloadbalancing:CreateListener'
+                  - 'elasticloadbalancing:DeleteListener'
+                  - 'elasticloadbalancing:CreateTargetGroup'
+                  - 'elasticloadbalancing:DeleteTargetGroup'
+                Resource: '*'
+              # IAM permissions for service accounts
+              - Effect: Allow
+                Action:
+                  - 'iam:CreateServiceLinkedRole'
+                  - 'iam:PassRole'
+                  - 'iam:GetRole'
+                  - 'iam:ListAttachedRolePolicies'
+                Resource: '*'
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-k0rdent-node-role'
+
+  K0rdentNodeInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref K0rdentNodeRole
+
+  # Controller Launch Template
+  ControllerLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${AWS::StackName}-k0rdent-controller'
+      LaunchTemplateData:
+        ImageId: !FindInMap [RegionMap, !Ref 'AWS::Region', AMI]
+        InstanceType: !Ref InstanceType
+        KeyName: !Ref KeyName
+        IamInstanceProfile:
+          Arn: !GetAtt K0rdentNodeInstanceProfile.Arn
+        SecurityGroupIds:
+          - !Ref K0rdentSecurityGroup
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs:
+              VolumeSize: 100
+              VolumeType: gp3
+              DeleteOnTermination: true
+        NetworkInterfaces:
+          - AssociatePublicIpAddress: false
+            DeviceIndex: 0
+            SubnetId: !Select [0, !Ref PrivateSubnetIds]
+            Groups:
+              - !Ref K0rdentSecurityGroup
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -e
+            exec > >(tee /var/log/user-data.log)
+            exec 2>&1
+            
+            echo "Starting k0rdent management cluster installation..."
+            
+            # Update system
+            apt-get update
+            apt-get upgrade -y
+            
+            # Install required packages
+            apt-get install -y curl wget git jq
+            
+            # Install k0s
+            curl -sSLf https://get.k0s.sh | sudo sh
+            
+            # Create k0s configuration with k0rdent extensions
+            mkdir -p /etc/k0s
+            cat > /etc/k0s/k0s.yaml << 'EOF'
+            apiVersion: k0s.k0sproject.io/v1beta1
+            kind: ClusterConfig
+            metadata:
+              name: k0rdent-management
+            spec:
+              api:
+                externalAddress: ${!PRIVATE_IP}
+                address: ${!PRIVATE_IP}
+              storage:
+                type: etcd
+              extensions:
+                helm:
+                  repositories:
+                  - name: prometheus-community
+                    url: https://prometheus-community.github.io/helm-charts
+                  - name: grafana
+                    url: https://grafana.github.io/helm-charts
+                  - name: jetstack
+                    url: https://charts.jetstack.io
+                  - name: k0rdent
+                    url: https://k0rdent.github.io/kcm
+                  charts:
+                  - name: cert-manager
+                    namespace: cert-manager
+                    chartname: jetstack/cert-manager
+                    version: "v1.13.2"
+                    values: |
+                      installCRDs: true
+                  - name: kube-prometheus-stack
+                    namespace: kosmotion
+                    chartname: prometheus-community/kube-prometheus-stack
+                    version: "54.2.2"
+                    values: |
+                      prometheus:
+                        prometheusSpec:
+                          serviceMonitorSelectorNilUsesHelmValues: false
+                          podMonitorSelectorNilUsesHelmValues: false
+                          retention: 30d
+                        service:
+                          type: NodePort
+                          nodePort: 30090
+                      grafana:
+                        adminPassword: admin
+                        service:
+                          type: NodePort
+                          nodePort: 30080
+                        persistence:
+                          enabled: true
+                          size: 10Gi
+                      alertmanager:
+                        enabled: true
+                  - name: kcm
+                    namespace: kcm-system
+                    chartname: k0rdent/kcm
+                    version: "0.0.1-dev"
+                    values: |
+                      controller:
+                        createNamespace: true
+                        createCRDs: true
+            EOF
+            
+            # Get private IP
+            PRIVATE_IP=$(curl -s http://169.254.169.254/latest/meta-data/local-ipv4)
+            sed -i "s/\${!PRIVATE_IP}/$PRIVATE_IP/g" /etc/k0s/k0s.yaml
+            
+            # Install k0s as controller
+            k0s install controller --config /etc/k0s/k0s.yaml --enable-worker
+            k0s start
+            
+            # Wait for k0s to be ready
+            echo "Waiting for k0s to be ready..."
+            sleep 60
+            
+            # Store join tokens in SSM Parameter Store
+            K0S_TOKEN=$(k0s token create --role=worker)
+            aws ssm put-parameter \
+              --name "/${AWS::StackName}/k0s-worker-token" \
+              --value "$K0S_TOKEN" \
+              --type "SecureString" \
+              --overwrite \
+              --region ${AWS::Region} || true
+            
+            # Generate kubeconfig for Lens
+            k0s kubeconfig admin > /home/ubuntu/lens-kubeconfig.yaml
+            sed -i "s/localhost/$PRIVATE_IP/g" /home/ubuntu/lens-kubeconfig.yaml
+            sed -i "s/127.0.0.1/$PRIVATE_IP/g" /home/ubuntu/lens-kubeconfig.yaml
+            chown ubuntu:ubuntu /home/ubuntu/lens-kubeconfig.yaml
+            chmod 600 /home/ubuntu/lens-kubeconfig.yaml
+            
+            # Create standard kubeconfig
+            cp /home/ubuntu/lens-kubeconfig.yaml /home/ubuntu/kubeconfig.yaml
+            
+            # Install kubectl for admin user
+            curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+            install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl
+            
+            # Install Helm
+            curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+            
+            # Install FluxCD CLI
+            curl -s https://fluxcd.io/install.sh | bash
+            export PATH=$PATH:/usr/local/bin
+            
+            # Wait for Kubernetes API to be available
+            echo "Waiting for Kubernetes API..."
+            while ! k0s kubectl get nodes &> /dev/null; do
+              sleep 5
+            done
+            
+            # Install FluxCD components
+            echo "Installing FluxCD components..."
+            k0s kubectl create namespace flux-system || true
+            flux install --namespace=flux-system
+            
+            # Create flux info file for user
+            cat > /home/ubuntu/flux-info.txt << 'FLUXEOF'
+            FluxCD is installed and ready to use.
+            
+            To bootstrap with GitHub:
+            flux bootstrap github \
+              --owner=<your-github-username> \
+              --repository=<repo-name> \
+              --branch=main \
+              --path=./clusters/k0rdent-mgmt \
+              --personal
+            
+            Or use the bootstrap-flux script from your workstation.
+            FLUXEOF
+            chown ubuntu:ubuntu /home/ubuntu/flux-info.txt
+            
+            # Wait for k0rdent components to be ready
+            echo "Waiting for k0rdent components..."
+            sleep 30
+            
+            # Create cluster info file
+            cat > /home/ubuntu/cluster-info.txt << CLUSTEREOF
+            k0rdent Management Cluster Information
+            ======================================
+            
+            Cluster Type: k0rdent Management Cluster on k0s
+            Private IP: $PRIVATE_IP
+            Kubernetes Version: $(k0s kubectl version --short 2>/dev/null | grep Server || echo "Pending")
+            
+            Access Information:
+            - SSH: ssh ubuntu@$PRIVATE_IP
+            - Kubernetes API: https://$PRIVATE_IP:6443
+            - Grafana: http://$PRIVATE_IP:30080 (admin/admin)
+            - Prometheus: http://$PRIVATE_IP:30090
+            
+            k0rdent Components:
+            - k0rdent Cluster Manager (kcm): Installed in kcm-system namespace
+            - FluxCD: Installed and ready for GitOps
+            - Cert Manager: Installed for certificate automation
+            - Prometheus + Grafana: Installed for observability
+            
+            Useful Commands:
+            - Check cluster status: sudo k0s status
+            - View nodes: sudo k0s kubectl get nodes
+            - View all pods: sudo k0s kubectl get pods -A
+            - Check k0rdent: sudo k0s kubectl get pods -n kcm-system
+            - Use kubectl: export KUBECONFIG=/home/ubuntu/kubeconfig.yaml
+            - Use flux: flux check
+            
+            Next Steps:
+            1. Configure provider credentials for child cluster management
+            2. Bootstrap FluxCD with your Git repository
+            3. Deploy managed cluster templates
+            4. Monitor via Grafana dashboard
+            
+            Documentation:
+            - k0rdent Docs: https://docs.k0rdent.io
+            - k0s Docs: https://docs.k0sproject.io
+            CLUSTEREOF
+            chown ubuntu:ubuntu /home/ubuntu/cluster-info.txt
+            
+            echo "k0rdent management cluster installation complete!"
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub '${AWS::StackName}-k0rdent-controller'
+              - Key: Role
+                Value: controller
+              - Key: Cluster
+                Value: !Ref AWS::StackName
+
+  # Controller Instance
+  ControllerInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref ControllerLaunchTemplate
+        Version: !GetAtt ControllerLaunchTemplate.LatestVersionNumber
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-k0rdent-controller-1'
+
+  # Worker Launch Template
+  WorkerLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    DependsOn: ControllerInstance
+    Properties:
+      LaunchTemplateName: !Sub '${AWS::StackName}-k0rdent-worker'
+      LaunchTemplateData:
+        ImageId: !FindInMap [RegionMap, !Ref 'AWS::Region', AMI]
+        InstanceType: !Ref InstanceType
+        KeyName: !Ref KeyName
+        IamInstanceProfile:
+          Arn: !GetAtt K0rdentNodeInstanceProfile.Arn
+        SecurityGroupIds:
+          - !Ref K0rdentSecurityGroup
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs:
+              VolumeSize: 80
+              VolumeType: gp3
+              DeleteOnTermination: true
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -e
+            exec > >(tee /var/log/user-data.log)
+            exec 2>&1
+            
+            echo "Starting k0s worker node installation..."
+            
+            # Update system
+            apt-get update
+            apt-get upgrade -y
+            
+            # Install k0s
+            curl -sSLf https://get.k0s.sh | sudo sh
+            
+            # Wait for controller to be ready and token to be available
+            echo "Waiting for join token..."
+            sleep 90
+            
+            # Get join token from SSM
+            K0S_TOKEN=$(aws ssm get-parameter \
+              --name "/${AWS::StackName}/k0s-worker-token" \
+              --with-decryption \
+              --query 'Parameter.Value' \
+              --output text \
+              --region ${AWS::Region})
+            
+            # Get controller IP
+            CONTROLLER_IP=$(aws ec2 describe-instances \
+              --filters "Name=tag:aws:cloudformation:stack-name,Values=${AWS::StackName}" \
+                        "Name=tag:Role,Values=controller" \
+                        "Name=instance-state-name,Values=running" \
+              --query 'Reservations[0].Instances[0].PrivateIpAddress' \
+              --output text \
+              --region ${AWS::Region})
+            
+            # Join cluster
+            k0s install worker --token-file <(echo "$K0S_TOKEN") --api-server "https://$CONTROLLER_IP:9443"
+            k0s start
+            
+            echo "k0s worker node installation complete!"
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub '${AWS::StackName}-k0rdent-worker'
+              - Key: Role
+                Value: worker
+              - Key: Cluster
+                Value: !Ref AWS::StackName
+
+  # Worker Auto Scaling Group
+  WorkerAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: ControllerInstance
+    Properties:
+      AutoScalingGroupName: !Sub '${AWS::StackName}-k0rdent-workers'
+      VPCZoneIdentifier: !Ref PrivateSubnetIds
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WorkerLaunchTemplate
+        Version: !GetAtt WorkerLaunchTemplate.LatestVersionNumber
+      MinSize: !Ref WorkerCount
+      MaxSize: !Ref WorkerCount
+      DesiredCapacity: !Ref WorkerCount
+      HealthCheckType: EC2
+      HealthCheckGracePeriod: 300
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-k0rdent-worker'
+          PropagateAtLaunch: true
+        - Key: Role
+          Value: worker
+          PropagateAtLaunch: true
+        - Key: Cluster
+          Value: !Ref AWS::StackName
+          PropagateAtLaunch: true
+
+Outputs:
+  ControllerPrivateIP:
+    Description: Private IP address of the k0rdent management cluster controller
+    Value: !GetAtt ControllerInstance.PrivateIpAddress
+    Export:
+      Name: !Sub '${AWS::StackName}-ControllerPrivateIP'
+
+  KubernetesAPIEndpoint:
+    Description: Kubernetes API Server endpoint (private)
+    Value: !Sub 'https://${ControllerInstance.PrivateIpAddress}:6443'
+    Export:
+      Name: !Sub '${AWS::StackName}-KubernetesAPI'
+
+  GrafanaDashboard:
+    Description: Grafana dashboard URL (accessible within VPC)
+    Value: !Sub 'http://${ControllerInstance.PrivateIpAddress}:30080'
+    Export:
+      Name: !Sub '${AWS::StackName}-Grafana'
+
+  PrometheusDashboard:
+    Description: Prometheus dashboard URL (accessible within VPC)
+    Value: !Sub 'http://${ControllerInstance.PrivateIpAddress}:30090'
+    Export:
+      Name: !Sub '${AWS::StackName}-Prometheus'
+
+  SSHCommand:
+    Description: SSH command to connect to controller (requires VPN/Bastion access)
+    Value: !Sub 'ssh ubuntu@${ControllerInstance.PrivateIpAddress}'
+
+  KubeconfigCommand:
+    Description: Command to retrieve kubeconfig
+    Value: !Sub 'scp ubuntu@${ControllerInstance.PrivateIpAddress}:/home/ubuntu/kubeconfig.yaml ./kubeconfig.yaml'
+
+  ClusterInfoCommand:
+    Description: Command to view cluster information
+    Value: !Sub 'ssh ubuntu@${ControllerInstance.PrivateIpAddress} "cat ~/cluster-info.txt"'
+
+  SecurityGroupId:
+    Description: Security Group ID for the k0rdent cluster
+    Value: !Ref K0rdentSecurityGroup
+    Export:
+      Name: !Sub '${AWS::StackName}-SecurityGroup'
+
+  VPCInfo:
+    Description: VPC configuration
+    Value: !Sub 'VPC: ${VpcId}, Subnets: ${PrivateSubnetIds}'

@@ -1,0 +1,9 @@
+---
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - sources/helm-repositories.yaml
+  - ingress-nginx/namespace.yaml
+  - ingress-nginx/release.yaml
+  - sealed-secrets/namespace.yaml
+  - sealed-secrets/release.yaml

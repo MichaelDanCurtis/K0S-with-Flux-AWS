@@ -1,0 +1,594 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'k0s Kubernetes Cluster with Kosmotion on AWS'
+
+Parameters:
+  VpcId:
+    Description: ID of the existing shared VPC
+    Type: AWS::EC2::VPC::Id
+    ConstraintDescription: Must be a valid VPC ID
+
+  PrivateSubnetIds:
+    Description: Comma-delimited list of private subnet IDs in the shared VPC (at least one required)
+    Type: List<AWS::EC2::Subnet::Id>
+    ConstraintDescription: Must be valid subnet IDs within the specified VPC
+
+  InstanceType:
+    Description: EC2 instance type for k0s nodes
+    Type: String
+    Default: t3.medium
+    AllowedValues:
+      - t3.small
+      - t3.medium
+      - t3.large
+      - t3.xlarge
+      - t3.2xlarge
+    ConstraintDescription: Must be a valid EC2 instance type
+
+  KeyName:
+    Description: Name of an existing EC2 KeyPair to enable SSH access
+    Type: AWS::EC2::KeyPair::KeyName
+    ConstraintDescription: Must be the name of an existing EC2 KeyPair
+
+  VpcCidr:
+    Description: CIDR block of the VPC for internal security group rules (typically 10.0.0.0/16 or similar)
+    Type: String
+    Default: 10.0.0.0/16
+    AllowedPattern: (\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/(\d{1,2})
+    ConstraintDescription: Must be a valid IP CIDR range of the form x.x.x.x/x
+
+  SSHLocation:
+    Description: IP address range that can SSH to the EC2 instances (VPN/Bastion CIDR, defaults to VPC CIDR)
+    Type: String
+    Default: 10.0.0.0/16
+    AllowedPattern: (\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/(\d{1,2})
+    ConstraintDescription: Must be a valid IP CIDR range of the form x.x.x.x/x
+
+  ControllerCount:
+    Description: Number of k0s controller nodes
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 3
+
+  WorkerCount:
+    Description: Number of k0s worker nodes
+    Type: Number
+    Default: 2
+    MinValue: 0
+    MaxValue: 10
+
+  # No public IPs are assigned in private VPC deployments
+
+Mappings:
+  RegionMap:
+    us-east-1:
+      AMI: ami-0c7217cdde317cfec  # Ubuntu 22.04 LTS
+    us-west-2:
+      AMI: ami-0efcece6bed30fd98  # Ubuntu 22.04 LTS
+    eu-west-1:
+      AMI: ami-0905a3c97561e0b69  # Ubuntu 22.04 LTS
+    eu-central-1:
+      AMI: ami-0faab6bdbac9486fb  # Ubuntu 22.04 LTS
+    ap-southeast-1:
+      AMI: ami-0df7a207adb9748c7  # Ubuntu 22.04 LTS
+
+Resources:
+  # Security Groups
+  K0sSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${AWS::StackName}-k0s-sg'
+      GroupDescription: Security group for k0s cluster nodes
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        # SSH Access
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref SSHLocation
+          Description: SSH access
+        # Kubernetes API Server (VPC-only access)
+        - IpProtocol: tcp
+          FromPort: 6443
+          ToPort: 6443
+          CidrIp: !Ref VpcCidr
+          Description: Kubernetes API (VPC-only)
+        # k0s join API
+        - IpProtocol: tcp
+          FromPort: 9443
+          ToPort: 9443
+          CidrIp: !Ref VpcCidr
+          Description: k0s join API
+        # Konnectivity
+        - IpProtocol: tcp
+          FromPort: 8132
+          ToPort: 8133
+          CidrIp: !Ref VpcCidr
+          Description: Konnectivity
+        # etcd peer communication
+        - IpProtocol: tcp
+          FromPort: 2379
+          ToPort: 2380
+          CidrIp: !Ref VpcCidr
+          Description: etcd
+        # Kubelet API
+        - IpProtocol: tcp
+          FromPort: 10250
+          ToPort: 10250
+          CidrIp: !Ref VpcCidr
+          Description: Kubelet API
+        # NodePort Services (VPC-only)
+        - IpProtocol: tcp
+          FromPort: 30000
+          ToPort: 32767
+          CidrIp: !Ref VpcCidr
+          Description: NodePort Services (VPC-only)
+        # Prometheus (VPC-only)
+        - IpProtocol: tcp
+          FromPort: 9090
+          ToPort: 9090
+          CidrIp: !Ref VpcCidr
+          Description: Prometheus (VPC-only)
+        # Allow all traffic within the security group
+        - IpProtocol: -1
+          SourceSecurityGroupId: !Ref K0sSecurityGroup
+          Description: Internal cluster communication
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: Allow all outbound traffic
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-k0s-sg'
+        - Key: Project
+          Value: k0s-kosmotion
+
+  # IAM Role for k0s nodes
+  K0sInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: K0sNodePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeInstances
+                  - ec2:DescribeRegions
+                  - ec2:DescribeRouteTables
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeVolumes
+                  - ec2:CreateSecurityGroup
+                  - ec2:CreateTags
+                  - ec2:CreateVolume
+                  - ec2:ModifyInstanceAttribute
+                  - ec2:ModifyVolume
+                  - ec2:AttachVolume
+                  - ec2:AuthorizeSecurityGroupIngress
+                  - ec2:CreateRoute
+                  - ec2:DeleteRoute
+                  - ec2:DeleteSecurityGroup
+                  - ec2:DeleteVolume
+                  - ec2:DetachVolume
+                  - ec2:RevokeSecurityGroupIngress
+                  - elasticloadbalancing:*
+                Resource: '*'
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-k0s-role'
+        - Key: Project
+          Value: k0s-kosmotion
+
+  K0sInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref K0sInstanceRole
+
+  # Controller Node(s)
+  K0sControllerLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${AWS::StackName}-controller-lt'
+      LaunchTemplateData:
+        ImageId: !FindInMap [RegionMap, !Ref 'AWS::Region', AMI]
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt K0sInstanceProfile.Arn
+        KeyName: !Ref KeyName
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: false
+            DeleteOnTermination: true
+            Groups:
+              - !Ref K0sSecurityGroup
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs:
+              VolumeSize: 50
+              VolumeType: gp3
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub '${AWS::StackName}-controller'
+              - Key: Project
+                Value: k0s-kosmotion
+              - Key: Role
+                Value: controller
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -e
+            
+            # Log all output
+            exec > >(tee /var/log/user-data.log)
+            exec 2>&1
+            
+            echo "Starting k0s controller installation..."
+            
+            # Update system
+            apt-get update
+            apt-get upgrade -y
+            
+            # Install dependencies
+            apt-get install -y curl wget jq awscli
+            
+            # Get instance metadata
+            INSTANCE_ID=$(ec2-metadata --instance-id | cut -d " " -f 2)
+            PRIVATE_IP=$(ec2-metadata --local-ipv4 | cut -d " " -f 2)
+            PUBLIC_IP=$PRIVATE_IP  # Use private IP since we're in a private VPC
+            
+            echo "Instance ID: $INSTANCE_ID"
+            echo "Private IP: $PRIVATE_IP"
+            
+            # Download and install k0s
+            curl -sSLf https://get.k0s.sh | sh
+            
+            # Create k0s config with Kosmotion extensions
+            mkdir -p /etc/k0s
+            cat > /etc/k0s/k0s.yaml <<EOF
+            apiVersion: k0s.k0sproject.io/v1beta1
+            kind: ClusterConfig
+            metadata:
+              name: k0s-kosmotion-cluster
+            spec:
+              api:
+                address: $PRIVATE_IP
+                externalAddress: $PUBLIC_IP
+                sans:
+                  - $PUBLIC_IP
+                  - $PRIVATE_IP
+              storage:
+                type: etcd
+              network:
+                provider: calico
+                calico:
+                  mode: vxlan
+                podCIDR: 10.244.0.0/16
+                serviceCIDR: 10.96.0.0/12
+              extensions:
+                helm:
+                  repositories:
+                    - name: stable
+                      url: https://charts.helm.sh/stable
+                    - name: prometheus-community
+                      url: https://prometheus-community.github.io/helm-charts
+                    - name: jetstack
+                      url: https://charts.jetstack.io
+                  charts:
+                    - name: prometheus
+                      chartname: prometheus-community/kube-prometheus-stack
+                      version: "55.5.0"
+                      namespace: monitoring
+                      values: |
+                        grafana:
+                          enabled: true
+                          service:
+                            type: NodePort
+                            nodePort: 30080
+                        prometheus:
+                          prometheusSpec:
+                            serviceMonitorSelectorNilUsesHelmValues: false
+                            podMonitorSelectorNilUsesHelmValues: false
+                    - name: cert-manager
+                      chartname: jetstack/cert-manager
+                      version: "v1.13.3"
+                      namespace: cert-manager
+                      values: |
+                        installCRDs: true
+            EOF
+            
+            # Install k0s controller
+            if [ ${ControllerCount} -eq 1 ]; then
+              echo "Installing single-node k0s controller+worker..."
+              k0s install controller --single --config /etc/k0s/k0s.yaml
+            else
+              echo "Installing k0s controller..."
+              k0s install controller --config /etc/k0s/k0s.yaml
+            fi
+            
+            # Start k0s
+            k0s start
+            
+            # Wait for k0s to be ready
+            echo "Waiting for k0s to be ready..."
+            sleep 60
+            
+            # Store join token in SSM Parameter Store
+            MAX_RETRIES=10
+            RETRY_COUNT=0
+            while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
+              if k0s token create --role worker > /tmp/worker-token.txt 2>/dev/null; then
+                aws ssm put-parameter \
+                  --name "/${AWS::StackName}/k0s/worker-token" \
+                  --value "$(cat /tmp/worker-token.txt)" \
+                  --type SecureString \
+                  --overwrite \
+                  --region ${AWS::Region} || true
+                
+                if [ ${ControllerCount} -gt 1 ]; then
+                  k0s token create --role controller > /tmp/controller-token.txt 2>/dev/null
+                  aws ssm put-parameter \
+                    --name "/${AWS::StackName}/k0s/controller-token" \
+                    --value "$(cat /tmp/controller-token.txt)" \
+                    --type SecureString \
+                    --overwrite \
+                    --region ${AWS::Region} || true
+                fi
+                
+                echo "Tokens stored in SSM Parameter Store"
+                break
+              fi
+              RETRY_COUNT=$((RETRY_COUNT + 1))
+              echo "Retry $RETRY_COUNT/$MAX_RETRIES: Waiting for k0s API..."
+              sleep 10
+            done
+            
+            # Export kubeconfig
+            k0s kubeconfig admin > /root/kubeconfig
+            export KUBECONFIG=/root/kubeconfig
+            
+            # Wait for nodes to be ready
+            echo "Waiting for cluster to be ready..."
+            sleep 30
+            
+            # Install FluxCD CLI
+            echo "Installing FluxCD CLI..."
+            curl -s https://fluxcd.io/install.sh | bash
+            
+            # Wait for API to be fully ready
+            echo "Waiting for Kubernetes API..."
+            sleep 30
+            
+            # Install FluxCD components (standalone mode - no Git bootstrap yet)
+            echo "Installing FluxCD components..."
+            /usr/local/bin/flux install --components=source-controller,kustomize-controller,helm-controller,notification-controller
+            
+            # Wait for FluxCD to be ready
+            echo "Waiting for FluxCD to be ready..."
+            kubectl wait --for=condition=ready pod -l app=source-controller -n flux-system --timeout=300s || true
+            kubectl wait --for=condition=ready pod -l app=kustomize-controller -n flux-system --timeout=300s || true
+            kubectl wait --for=condition=ready pod -l app=helm-controller -n flux-system --timeout=300s || true
+            
+            # Create a marker file to indicate FluxCD is installed
+            touch /home/ubuntu/fluxcd-installed.txt
+            cat > /home/ubuntu/flux-info.txt <<FLUXINFO
+            FluxCD Installation Complete
+            ============================
+            
+            FluxCD has been pre-installed on this cluster.
+            
+            To bootstrap with your Git repository, run:
+            
+              export GITHUB_TOKEN=<your-token>
+              flux bootstrap github \\
+                --owner=<your-org> \\
+                --repository=<your-repo> \\
+                --branch=main \\
+                --path=./flux/clusters/k0s-kosmotion \\
+                --personal
+            
+            For more information, see: FLUXCD-SETUP.md
+            FLUXINFO
+            chown ubuntu:ubuntu /home/ubuntu/flux-info.txt
+            
+            echo "k0s controller installation complete!"
+            k0s status
+            echo ""
+            echo "FluxCD is ready for bootstrap!"
+            echo "See /home/ubuntu/flux-info.txt for details"
+
+  K0sController:
+    Type: AWS::EC2::Instance
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref K0sControllerLaunchTemplate
+        Version: !GetAtt K0sControllerLaunchTemplate.LatestVersionNumber
+      SubnetId: !Select [0, !Ref PrivateSubnetIds]
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-controller-1'
+
+  # Worker Nodes
+  K0sWorkerLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Condition: CreateWorkers
+    Properties:
+      LaunchTemplateName: !Sub '${AWS::StackName}-worker-lt'
+      LaunchTemplateData:
+        ImageId: !FindInMap [RegionMap, !Ref 'AWS::Region', AMI]
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt K0sInstanceProfile.Arn
+        KeyName: !Ref KeyName
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: false
+            DeleteOnTermination: true
+            Groups:
+              - !Ref K0sSecurityGroup
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs:
+              VolumeSize: 50
+              VolumeType: gp3
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub '${AWS::StackName}-worker'
+              - Key: Project
+                Value: k0s-kosmotion
+              - Key: Role
+                Value: worker
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -e
+            
+            # Log all output
+            exec > >(tee /var/log/user-data.log)
+            exec 2>&1
+            
+            echo "Starting k0s worker installation..."
+            
+            # Update system
+            apt-get update
+            apt-get upgrade -y
+            
+            # Install dependencies
+            apt-get install -y curl wget jq awscli
+            
+            # Download and install k0s
+            curl -sSLf https://get.k0s.sh | sh
+            
+            # Wait for controller to be ready and token to be available
+            echo "Waiting for join token..."
+            MAX_RETRIES=30
+            RETRY_COUNT=0
+            while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
+              TOKEN=$(aws ssm get-parameter \
+                --name "/${AWS::StackName}/k0s/worker-token" \
+                --with-decryption \
+                --query 'Parameter.Value' \
+                --output text \
+                --region ${AWS::Region} 2>/dev/null) || true
+              
+              if [ -n "$TOKEN" ]; then
+                echo "$TOKEN" > /tmp/join-token.txt
+                echo "Token retrieved successfully"
+                break
+              fi
+              
+              RETRY_COUNT=$((RETRY_COUNT + 1))
+              echo "Retry $RETRY_COUNT/$MAX_RETRIES: Waiting for token..."
+              sleep 20
+            done
+            
+            if [ ! -f /tmp/join-token.txt ]; then
+              echo "ERROR: Failed to retrieve join token"
+              exit 1
+            fi
+            
+            # Install k0s worker
+            k0s install worker --token-file /tmp/join-token.txt
+            
+            # Start k0s
+            k0s start
+            
+            echo "k0s worker installation complete!"
+            sleep 10
+            k0s status
+
+  K0sWorkerAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Condition: CreateWorkers
+    DependsOn: K0sController
+    Properties:
+      AutoScalingGroupName: !Sub '${AWS::StackName}-workers'
+      VPCZoneIdentifier: !Ref PrivateSubnetIds
+      LaunchTemplate:
+        LaunchTemplateId: !Ref K0sWorkerLaunchTemplate
+        Version: !GetAtt K0sWorkerLaunchTemplate.LatestVersionNumber
+      MinSize: !Ref WorkerCount
+      MaxSize: !Ref WorkerCount
+      DesiredCapacity: !Ref WorkerCount
+      HealthCheckType: EC2
+      HealthCheckGracePeriod: 300
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-worker'
+          PropagateAtLaunch: true
+        - Key: Project
+          Value: k0s-kosmotion
+          PropagateAtLaunch: true
+
+Conditions:
+  CreateWorkers: !Not [!Equals [!Ref WorkerCount, 0]]
+
+Outputs:
+  ControllerPrivateIP:
+    Description: Private IP address of the k0s controller
+    Value: !GetAtt K0sController.PrivateIp
+    Export:
+      Name: !Sub '${AWS::StackName}-controller-ip'
+
+  ControllerInstanceId:
+    Description: Instance ID of the k0s controller
+    Value: !Ref K0sController
+    Export:
+      Name: !Sub '${AWS::StackName}-controller-instance-id'
+
+  KubernetesAPIEndpoint:
+    Description: Kubernetes API endpoint (use private IP for VPC access)
+    Value: !Sub 'https://${K0sController.PrivateIp}:6443'
+    Export:
+      Name: !Sub '${AWS::StackName}-api-endpoint'
+
+  SSHCommand:
+    Description: SSH command to connect to the controller (requires VPN or bastion access to private VPC)
+    Value: !Sub 'ssh ubuntu@${K0sController.PrivateIp}'
+
+  KubeconfigCommand:
+    Description: Command to retrieve kubeconfig
+    Value: !Sub 'ssh ubuntu@${K0sController.PrivateIp} "sudo k0s kubeconfig admin"'
+
+  GrafanaDashboard:
+    Description: Grafana dashboard URL (accessible within VPC)
+    Value: !Sub 'http://${K0sController.PrivateIp}:30080'
+
+  LensConnectionInfo:
+    Description: Information for connecting Lens IDE
+    Value: !Sub 'Controller IP: ${K0sController.PrivateIp} - Requires VPN/bastion access to private VPC. Run kubeconfig command to get credentials.'
+
+  VPCId:
+    Description: Shared VPC ID used for deployment
+    Value: !Ref VpcId
+    Export:
+      Name: !Sub '${AWS::StackName}-vpc-id'
+
+  SecurityGroupId:
+    Description: Security Group ID for k0s cluster
+    Value: !Ref K0sSecurityGroup
+    Export:
+      Name: !Sub '${AWS::StackName}-sg-id'
+
+  SubnetIds:
+    Description: Private subnet IDs used for k0s nodes
+    Value: !Join [',', !Ref PrivateSubnetIds]
+    Export:
+      Name: !Sub '${AWS::StackName}-subnet-ids'
